@@ -1,0 +1,10 @@
+name: mac-ssh
+on: workflow_dispatch
+jobs:
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: mxschmitt/action-tmate@v3
+        with:
+          limit-access-to-actor: true
