@@ -1,10 +1,233 @@
-name: mac-ssh
-on: workflow_dispatch
+name: macOS one-shot session
+
+# 手动开启的 macOS 桌面会话，用于在 Apple Silicon runner 上完成一次
+# 交互式操作（登录 App Store、安装 App、跑一次性 setup），然后通过
+# Tailscale 把结果拉回本机。
+#
+# 注意：
+# - 必须用 Apple Silicon runner（macos-26 / macos-15）：只有它能在 Mac 上
+#   安装并运行 iPhone/iPad 应用。
+# - VNC 使用 Vine Server (OSXvnc)。macOS 自带的"屏幕共享"在托管镜像上
+#   会返回全黑画面（已被实测），Vine Server 用 CGDisplayCreateImage 采集，
+#   能看到真实桌面。
+# - 不要把任何敏感产物（model .bin、credential、日志）用 upload-artifact
+#   上传。回传走 Tailscale 上的 scp 或 VNC 剪贴板。
+# - 用完立刻取消本 run；会话结束节点会自动从 tailnet 消失。
+
+on:
+  workflow_dispatch:
+    inputs:
+      session_minutes:
+        description: "会话保持多少分钟（1-240）"
+        type: number
+        default: 60
+
+permissions:
+  contents: read
+
 jobs:
-  mac:
-    runs-on: macos-latest
-    timeout-minutes: 120
+  mac-session:
+    runs-on: macos-26
+    timeout-minutes: 360
     steps:
-      - uses: mxschmitt/action-tmate@v3
+      # ---------------------------------------------------------------
+      - name: 校验会话时长
+        id: validate
+        env:
+          SESSION_MINUTES: ${{ inputs.session_minutes }}
+        run: |
+          set -euo pipefail
+          case "$SESSION_MINUTES" in
+            ''|*[!0-9]*) echo "session_minutes 必须是整数分钟。" >&2; exit 1 ;;
+          esac
+          if [ "${#SESSION_MINUTES}" -gt 3 ] || [ "$SESSION_MINUTES" -lt 1 ] || [ "$SESSION_MINUTES" -gt 240 ]; then
+            echo "session_minutes 必须在 1 到 240 之间。" >&2
+            exit 1
+          fi
+
+      # ---------------------------------------------------------------
+      - name: 检查 Tailscale key 已配置
+        id: tskey
+        if: ${{ !cancelled() && steps.validate.outcome == 'success' }}
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+        run: |
+          if [ -z "$TS_AUTHKEY" ]; then
+            echo "缺少仓库 Secret TS_AUTHKEY。请添加一个 reusable + ephemeral 的 Tailscale auth key。" >&2
+            exit 1
+          fi
+          echo "TS_AUTHKEY 已配置。"
+
+      - name: 把 runner 接入 Tailscale
+        id: tailscale
+        if: ${{ !cancelled() && steps.tskey.outcome == 'success' }}
+        uses: tailscale/github-action@d1b6cd204f8dceda5b3eaad7f1f767be390056cd # v4.2.0
         with:
-          limit-access-to-actor: true
+          authkey: ${{ secrets.TS_AUTHKEY }}
+          hostname: mac-one-shot
+
+      # SSH 只接受触发者自己 GitHub 账号上发布的公钥。
+      - name: 开启 SSH（用于回传结果）
+        id: ssh
+        if: ${{ !cancelled() && steps.tailscale.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SESSION_USER: ${{ github.triggering_actor }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.ssh"
+          gh api "users/${SESSION_USER}/keys" --jq '.[].key' > "$HOME/.ssh/authorized_keys"
+          if [ ! -s "$HOME/.ssh/authorized_keys" ]; then
+            echo "账号 ${SESSION_USER} 没有发布 SSH key，无法登录。请先在 GitHub 账号里添加 SSH key。" >&2
+            exit 1
+          fi
+          chmod 700 "$HOME/.ssh"
+          chmod 600 "$HOME/.ssh/authorized_keys"
+          sudo systemsetup -setremotelogin on
+          echo "SSH 已开启，仅接受 ${SESSION_USER} 的 GitHub key。"
+
+      # ---------------------------------------------------------------
+      - name: 启动 Vine Server（控制台会话内的 VNC）
+        id: vnc
+        if: ${{ !cancelled() && steps.tailscale.outcome == 'success' }}
+        env:
+          SESSION_MINUTES: ${{ inputs.session_minutes }}
+        run: |
+          set -euo pipefail
+          # 每次会话生成随机 VNC 密码；日志里遮蔽，用户通过 SSH 读取文件。
+          vnc_pw=$(openssl rand -base64 18 | tr -dc 'a-zA-Z0-9' | head -c 16)
+          echo "::add-mask::$vnc_pw"
+          printf '%s' "$vnc_pw" > "$HOME/vnc-password.txt"
+          chmod 600 "$HOME/vnc-password.txt"
+
+          # Vine Server 5.3.2：固定版本 + 校验和（GPLv3，免费开源）
+          VINE_VERSION="5.3.2"
+          VINE_DMG="$RUNNER_TEMP/VineServer-${VINE_VERSION}.dmg"
+          VINE_SHA256="9cbea2f972b235029c9d68b15004e3d401668c3a24e86d60719eed26f2cc5a71"
+          curl -fsSL --proto =https -o "$VINE_DMG" \
+            "https://github.com/stweil/OSXvnc/releases/download/V${VINE_VERSION}/VineServer-${VINE_VERSION}.dmg"
+          ACTUAL=$(shasum -a 256 "$VINE_DMG" | cut -d' ' -f1)
+          if [ "$ACTUAL" != "$VINE_SHA256" ]; then
+            echo "Vine Server 校验和不匹配。" >&2
+            exit 1
+          fi
+
+          MOUNT=$(hdiutil attach -nobrowse -readonly "$VINE_DMG" | awk -F'\t' '/\/Volumes\//{gsub(/^ +| +$/, "", $NF); print $NF; exit}')
+          [ -n "$MOUNT" ] || { echo "无法挂载 DMG。" >&2; exit 1; }
+          APP_SRC=$(find "$MOUNT" -maxdepth 3 -name 'Vine Server.app' -type d | head -n 1)
+          [ -n "$APP_SRC" ] || { echo "DMG 里没有 Vine Server.app。" >&2; exit 1; }
+          mkdir -p "$HOME/vine-server"
+          ditto "$APP_SRC" "$HOME/vine-server/Vine Server.app"
+          hdiutil detach "$MOUNT" -quiet
+
+          VINE_APP="$HOME/vine-server/Vine Server.app"
+          OSXvnc_BIN=$(find "$VINE_APP" -name 'OSXvnc-server' -type f | head -n 1)
+          STOREPASSWD_BIN=$(find "$VINE_APP" -name 'storepasswd' -type f | head -n 1)
+          [ -n "$OSXvnc_BIN" ] && [ -n "$STOREPASSWD_BIN" ] || { echo "缺少服务端二进制。" >&2; exit 1; }
+          chmod +x "$OSXvnc_BIN" "$STOREPASSWD_BIN"
+          "$STOREPASSWD_BIN" "$vnc_pw" "$HOME/vnc-passwd"   # 路径必须全小写
+          chmod 600 "$HOME/vnc-passwd"
+          nohup "$OSXvnc_BIN" -rfbport 5900 -rfbauth "$HOME/vnc-passwd" > "$RUNNER_TEMP/osxvnc.log" 2>&1 &
+          VINE_PID=$!
+          for _ in $(seq 1 30); do
+            kill -0 "$VINE_PID" 2>/dev/null || { cat "$RUNNER_TEMP/osxvnc.log" >&2; exit 1; }
+            nc -z 127.0.0.1 5900 && break
+            sleep 1
+          done
+          nc -z 127.0.0.1 5900 || { echo "VNC 端口没有监听。" >&2; exit 1; }
+
+          # 防止显示休眠导致 VNC 画面变黑
+          sudo pmset -a displaysleep 0 sleep 0 disksleep 0 2>/dev/null || true
+          caffeinate -dimsu -t $(( SESSION_MINUTES * 60 + 300 )) >/dev/null 2>&1 &
+
+      - name: 自检——确认桌面不是黑屏
+        id: verify
+        if: ${{ !cancelled() && steps.vnc.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          # macOS 15 上首次 screencapture 会弹 TCC 授权窗，先触发并点 Allow
+          screencapture -x "$RUNNER_TEMP/warm.png" || true
+          sleep 3
+          osascript -e 'tell application "System Events" to tell (first process whose name contains "UserNotificationCenter") to click button "Allow" of window 1' || true
+          sleep 1
+          screencapture -x "$RUNNER_TEMP/desktop.png"
+          [ -s "$RUNNER_TEMP/desktop.png" ] || { echo "截图失败。" >&2; exit 1; }
+
+          # 用标准库解析 PNG，统计非黑像素比例（纯 Python，无第三方依赖）
+          python3 - "$RUNNER_TEMP/desktop.png" <<'PY'
+          import struct, zlib, sys
+          d = open(sys.argv[1], 'rb').read()
+          assert d[:8] == b'\x89PNG\r\n\x1a\n', 'not a PNG'
+          i, idat = 8, b''
+          while i < len(d):
+              ln = struct.unpack('>I', d[i:i+4])[0]; typ = d[i+4:i+8]; data = d[i+8:i+8+ln]; i += 12 + ln
+              if typ == b'IHDR': w, h, bitd, ctype = struct.unpack('>IIBB', data[:10])
+              elif typ == b'IDAT': idat += data
+              elif typ == b'IEND': break
+          ch = {0:1, 2:3, 3:1, 4:2, 6:4}[ctype]
+          assert bitd == 8, 'unsupported bit depth'
+          raw = zlib.decompress(idat); stride = w * ch; pos = 0
+          prev = bytearray(stride); nonblack = 0
+          for _ in range(h):
+              f = raw[pos]; pos += 1
+              line = bytearray(raw[pos:pos+stride]); pos += stride
+              for x in range(stride):
+                  a = line[x-ch] if x >= ch else 0
+                  b = prev[x]
+                  c = prev[x-ch] if x >= ch else 0
+                  if f == 1: line[x] = (line[x] + a) & 255
+                  elif f == 2: line[x] = (line[x] + b) & 255
+                  elif f == 3: line[x] = (line[x] + (a+b)//2) & 255
+                  elif f == 4:
+                      pa, pb, pc = abs(b-c), abs(a-c), abs(a+b-2*c)
+                      pr = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
+                      line[x] = (line[x] + pr) & 255
+              for x in range(0, stride, ch):
+                  if any(v > 8 for v in line[x:x+3]): nonblack += 1
+              prev = line
+          frac = nonblack / (w*h)
+          print(f'非黑像素：{nonblack}/{w*h} ({frac:.2%})')
+          sys.exit(0 if frac > 0.005 else 1)
+          PY
+
+          TS_IP=$(tailscale ip -4 | head -n 1)
+          nc -z "$TS_IP" 5900 || { echo "Tailscale 地址上的 5900 不通。" >&2; exit 1; }
+          echo "自检通过：VNC 画面正常，且 ${TS_IP}:5900 可达。"
+
+      # ---------------------------------------------------------------
+      - name: 写出连接说明
+        id: instructions
+        if: ${{ !cancelled() && steps.verify.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          TS_IP=$(tailscale ip -4 | head -n 1)
+          TS_NAME=$(tailscale status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"].rstrip("."))' || true)
+          {
+            echo "## macOS 一次性会话已就绪"
+            echo ""
+            echo "runner 在你的 tailnet 中：\`${TS_NAME:-mac-one-shot}\` (${TS_IP})。你自己的电脑也必须接入同一个 tailnet。"
+            echo ""
+            echo "1. 终端：\`ssh runner@${TS_IP}\`"
+            echo "2. 桌面：VNC 客户端打开 \`vnc://${TS_IP}:5900\`，密码在 SSH 会话里用 \`cat ~/vnc-password.txt\` 读取。"
+            echo "   TigerVNC 用户：Options → Security → Authentication 只勾选 **Standard VNC**。"
+            echo "3. 在桌面里完成你要做的交互操作（App Store 登录、安装 App、打开一次、跑一次性 setup）。"
+            echo "4. **回传结果请走 scp 或 VNC 剪贴板，不要用 artifact。**："
+            echo "   \`\`\`sh"
+            echo "   scp runner@${TS_IP}:~/path/to/model.bin ."
+            echo "   \`\`\`"
+            echo "5. 结束后在本机 \`gh run cancel\` 或直接等会话超时（超时会被标记为 failed，属正常现象）。"
+            echo ""
+            echo "本会话没有上传任何 artifact。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 保持会话
+        if: ${{ !cancelled() && steps.instructions.outcome == 'success' }}
+        timeout-minutes: ${{ inputs.session_minutes }}
+        env:
+          SESSION_MINUTES: ${{ inputs.session_minutes }}
+        run: |
+          echo "会话开放 ${SESSION_MINUTES} 分钟，请通过 Tailscale 连接。"
+          end=$(( $(date +%s) + SESSION_MINUTES * 60 ))
+          while [ "$(date +%s)" -lt "$end" ]; do sleep 30; done
+          echo "会话时间结束。"
